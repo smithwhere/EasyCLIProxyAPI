@@ -223,8 +223,114 @@ fn cached_meta_if_fresh(config_path: &Path, metadata: &fs::Metadata) -> Option<A
     (*cached_stamp == stamp).then(|| Arc::clone(meta))
 }
 
+const CLIENT_KEY_PATHS: &[&[&str]] = &[
+    &["access", "api-keys"],
+    &["api-keys"],
+    &["auth", "providers", "config-api-key", "api-key-entries"],
+    &["auth", "providers", "config-api-key", "api-keys"],
+];
+const KEY_FIELDS: &[&str] = &["api-key", "apiKey", "key", "Key"];
+
+fn client_key_list(root: &Mapping) -> Option<(&'static [&'static str], &Value)> {
+    CLIENT_KEY_PATHS.iter().find_map(|&path| {
+        let value = nested_yaml_value(root, path)?;
+        // The top-level map holds upstream credentials, not client keys.
+        (!(path.len() == 1 && value.is_mapping())).then_some((path, value))
+    })
+}
+
+// A typed string read preserves scalar spelling and follows YAML aliases.
+// Only revisit the client key path when implicit typing could change a key.
+pub(crate) fn parse_settings_document(content: &str) -> Result<Value, String> {
+    use serde::de::DeserializeSeed;
+    let mut doc = parse_yaml(content, "Failed to parse kernel configuration")?;
+    if let Some((path, Value::Sequence(keys))) = doc.as_mapping().and_then(client_key_list) {
+        let typed = |v: &Value| matches!(v, Value::Number(_) | Value::Bool(_));
+        if keys.iter().any(|v| typed(v) || KEY_FIELDS.iter().any(|k| v.get(*k).is_some_and(typed))) {
+            ClientKeyReader(&mut doc, path).deserialize(serde_norway::Deserializer::from_str(content))
+                .map_err(|e| format!("Failed to read client keys: {e}"))?;
+        }
+    }
+    Ok(doc)
+}
+
+struct ClientKeyReader<'a>(&'a mut Value, &'static [&'static str]);
+
+impl<'de> serde::de::DeserializeSeed<'de> for ClientKeyReader<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        match self.0 {
+            Value::Mapping(_) => d.deserialize_map(self),
+            Value::Sequence(_) if self.1.is_empty() => d.deserialize_seq(self),
+            Value::Number(_) | Value::Bool(_) => {
+                *self.0 = Value::String(String::deserialize(d)?);
+                Ok(())
+            }
+            _ => serde::de::IgnoredAny::deserialize(d).map(|_| ()),
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ClientKeyReader<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("client key list or mapping")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        while let Some(key) = map.next_key::<Value>()? {
+            let path = match self.1.split_first() {
+                Some((&name, rest)) if key.as_str() == Some(name) => rest,
+                None if key.as_str().is_some_and(|k| KEY_FIELDS.contains(&k)) => &[],
+                _ => { map.next_value::<serde::de::IgnoredAny>()?; continue; }
+            };
+            map.next_value_seed(ClientKeyReader(&mut self.0[&key], path))?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        if let Value::Sequence(keys) = self.0 {
+            for key in keys {
+                seq.next_element_seed(ClientKeyReader(key, &[]))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn reload_core_config_at(path: &Path, gui: &GuiConfigFile) -> Result<CoreConfigSettings, String> {
+    let _guard = lock_core_config_file()?;
+    let content = read_text(path, "kernel configuration")?;
+    let document = parse_settings_document(&content)?;
+    let settings = core_config_settings_from_value(&document)?;
+    let keys = if !settings.api_keys_configured && !gui.api_keys.is_empty() {
+        gui_api_key_values(&gui.api_keys)
+    } else if client_keys_need_conversion(&document) && settings.api_keys_configured {
+        settings.api_keys.clone()
+    } else {
+        return Ok(settings);
+    };
+    let updated = patch_core_api_keys_yaml(&content, &keys)?;
+    if read_text(path, "kernel configuration")? != content {
+        return Err("Kernel configuration changed while restoring client keys".into());
+    }
+    write_core_config_if_changed(path, &updated)?;
+    core_config_settings_from_value(&parse_settings_document(&updated)?)
+}
+
+// A running kernel reads client key strings, not historical provider records.
+pub(crate) fn client_keys_need_conversion(document: &Value) -> bool {
+    document.as_mapping().and_then(client_key_list).is_some_and(|(path, value)| {
+        path.starts_with(&["auth", "providers"])
+            || value.as_sequence().is_some_and(|items| items.iter().any(Value::is_mapping))
+    })
+}
+
 pub(crate) fn update_core_config_meta_cache(path: &Path, content: &str) {
-    let (Ok(metadata), Ok(document)) = (fs::metadata(path), serde_norway::from_str::<Value>(content)) else {
+    let (Ok(metadata), Ok(document)) = (fs::metadata(path), parse_settings_document(content)) else {
         invalidate_core_config_meta_cache_if_matches(path);
         return;
     };
@@ -256,7 +362,7 @@ pub fn read_core_config_meta_at(config_path: &Path) -> Result<Arc<CoreConfigMeta
     }
     let _config_guard = lock_core_config_file()?;
     let metadata = fs::metadata(config_path).ok();
-    let (_, document) = read_core_config_document_at(config_path)?;
+    let document = parse_settings_document(&read_text(config_path, "kernel configuration")?)?;
     let meta = Arc::new(CoreConfigMeta::from_document(&document));
     if let Some(metadata) = metadata.filter(fs::Metadata::is_file) {
         let stamp = CoreConfigFileStamp::from_metadata(config_path, &metadata);
@@ -1183,6 +1289,13 @@ fn lift_legacy_core_config_fields(document: &mut Value, legacy: &Mapping, templa
     for (legacy_path, v8_path) in legacy_extended_config_paths() {
         copy(document, &legacy_path, &v8_path)?;
     }
+    // Migration overwrites fallbacks, so apply explicit aliases from lowest to highest priority.
+    for (native, alias) in extended::CODEX_PROVIDER_ALIASES.iter().rev() {
+        let path: Vec<_> = alias.split('/').collect();
+        if nested_yaml_value(legacy, &path).is_some() {
+            copy(document, &path, &native.split('/').collect::<Vec<_>>())?;
+        }
+    }
     Ok(())
 }
 
@@ -1247,25 +1360,24 @@ pub fn patch_core_api_keys_yaml(content: &str, api_keys: &[String]) -> Result<St
     let parsed = parse_yaml(content, "Failed to parse kernel configuration")?;
     let root = root_mapping(&parsed, ROOT_MAPPING_ERR)?;
     if core_config_uses_v8(&parsed) {
-        return patch_core_yaml_document(content, |doc| {
-            set_core_yaml_path_value(doc, &["access", "api-keys"], Value::Sequence(api_keys.iter().cloned().map(Value::String).collect()))
-        })
-        .map(|u| u.unwrap_or_else(|| content.to_string()));
+        let mut updated = parsed.clone();
+        let keys = Value::Sequence(api_keys.iter().cloned().map(Value::String).collect());
+        set_core_yaml_path_value(&mut updated, &["access", "api-keys"], keys)?;
+        remove_legacy_api_keys(updated.as_mapping_mut().ok_or(ROOT_MAPPING_ERR)?);
+        return render_yaml_value_changes_with_deletions(content, &parsed, &updated);
     }
-    let has_legacy = ["api-key-entries", "api-keys"]
-        .iter()
-        .any(|k| nested_yaml_value(root, &["auth", "providers", "config-api-key", k]).is_some());
-    let content = if has_legacy {
-        let file = content.parse::<yaml_edit::YamlFile>().map_err(|e| format!("Failed to parse kernel configuration: {e}"))?;
-        let doc = file.document().ok_or("Kernel configuration has no YAML document")?;
-        clear_legacy_api_key_paths(&doc);
-        file.to_string()
-    } else {
-        content.to_string()
-    };
-    let updated = replace_top_level_yaml_block(&content, "api-keys", &render_core_api_keys_yaml(api_keys)?);
-    parse_yaml(&updated, "Failed to validate updated kernel configuration")?;
-    Ok(updated)
+    let mut expected = parsed.clone();
+    set_core_api_keys(&mut expected, api_keys.to_vec())?;
+    // Keep the template's insertion point only when it produces exactly the intended document.
+    if !api_keys.is_empty() && !root.contains_key("api-keys") {
+        let mut block = render_core_api_keys_yaml(api_keys)?;
+        if content.contains("\r\n") { block = block.replace('\n', "\r\n"); }
+        let candidate = replace_top_level_yaml_block(content, "api-keys", &block);
+        if serde_norway::from_str::<Value>(&candidate).ok().as_ref() == Some(&expected) {
+            return Ok(candidate);
+        }
+    }
+    render_yaml_value_changes_with_deletions(content, &parsed, &expected)
 }
 
 pub fn render_core_api_keys_yaml(api_keys: &[String]) -> Result<String, String> {
@@ -1347,12 +1459,6 @@ pub fn replace_yaml_range(content: &str, start: usize, end: usize, block: &str) 
     result
 }
 
-pub fn clear_legacy_api_key_paths(document: &yaml_edit::Document) {
-    use yaml_edit::path::YamlPath;
-    let _ = document.try_remove_path("auth.providers.config-api-key.api-key-entries");
-    let _ = document.try_remove_path("auth.providers.config-api-key.api-keys");
-}
-
 #[cfg(test)]
 pub fn set_yaml_edit_nested_value(
     document: &yaml_edit::Document,
@@ -1419,7 +1525,7 @@ pub fn core_config_settings_from_value(document: &Value) -> Result<CoreConfigSet
         port,
         auth_dir: parse_str(auth_dir_val, "auth-dir", "~/.cli-proxy-api")?,
         auth_dir_configured: auth_dir_val.is_some(),
-        api_keys_configured: !api_keys.is_empty() || (declared_api_keys.is_empty() && core_api_keys_declared(root)),
+        api_keys_configured: !api_keys.is_empty() || matches!(client_key_list(root), Some((_, Value::Sequence(keys))) if keys.is_empty()),
         api_keys,
         management_secret_configured: management_secret_key.as_deref().is_some_and(|v| !v.is_empty()),
         debug: parse_bool(get(&["observability", "logs", "debug"], &["debug"]), "debug", false)?,
@@ -1453,25 +1559,9 @@ pub fn core_config_settings_from_value(document: &Value) -> Result<CoreConfigSet
     })
 }
 
-fn core_api_keys_declared(root: &Mapping) -> bool {
-    nested_yaml_value(root, &["access", "api-keys"]).is_some()
-        || yaml_mapping_value(root, "api-keys").is_some_and(|v| !v.is_mapping())
-        || nested_yaml_value(root, &["auth", "providers", "config-api-key"])
-            .and_then(Value::as_mapping)
-            .is_some_and(|m| yaml_mapping_value(m, "api-key-entries").is_some() || yaml_mapping_value(m, "api-keys").is_some())
-}
-
 pub fn extract_core_api_keys(root: &Mapping) -> Result<Vec<String>, String> {
-    if let Some(value) = nested_yaml_value(root, &["access", "api-keys"]) {
-        return extract_api_key_sequence(value, "access.api-keys");
-    }
-    if let Some(value) = yaml_mapping_value(root, "api-keys") {
-        return if value.is_mapping() { Ok(Vec::new()) } else { extract_api_key_sequence(value, "api-keys") };
-    }
-    nested_yaml_value(root, &["auth", "providers", "config-api-key"])
-        .and_then(Value::as_mapping)
-        .and_then(|m| yaml_mapping_value(m, "api-key-entries").or_else(|| yaml_mapping_value(m, "api-keys")))
-        .map(|v| extract_api_key_sequence(v, "auth.providers.config-api-key"))
+    client_key_list(root)
+        .map(|(path, value)| extract_api_key_sequence(value, &path.join(".")))
         .transpose()
         .map(Option::unwrap_or_default)
 }
@@ -1489,12 +1579,17 @@ pub fn extract_api_key_sequence(value: &Value, field_name: &str) -> Result<Vec<S
 }
 
 pub fn extract_api_key_value(value: &Value) -> Option<Result<String, String>> {
+    if value.is_null() { return None; }
     if let Some(s) = value.as_str() {
         let s = s.trim();
         return (!s.is_empty()).then(|| Ok(s.to_string()));
     }
-    let mapping = value.as_mapping()?;
-    for key in ["api-key", "apiKey", "key", "Key"] {
+    if let Value::Number(n) = value { return Some(Ok(n.to_string())); }
+    if let Value::Bool(b) = value { return Some(Ok(b.to_string())); }
+    let Some(mapping) = value.as_mapping() else {
+        return Some(Err("Invalid authentication key entry".to_string()));
+    };
+    for key in KEY_FIELDS {
         if let Some(s) = yaml_mapping_value(mapping, key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             return Some(Ok(s.to_string()));
         }
@@ -1511,16 +1606,18 @@ pub fn extract_core_management_secret_key(root: &Mapping) -> Result<Option<Strin
     value.as_str().map(|s| Some(s.trim().to_string())).ok_or_else(|| "remote-management.secret-key must be a string".to_string())
 }
 
-#[cfg(test)]
 pub fn set_core_api_keys(document: &mut Value, api_keys: Vec<String>) -> Result<(), String> {
     let root = document.as_mapping_mut().ok_or(ROOT_MAPPING_ERR)?;
-    root.insert(yaml_key("api-keys"), Value::Sequence(api_keys.into_iter().map(Value::String).collect()));
+    if api_keys.is_empty() {
+        root.remove("api-keys");
+    } else {
+        root.insert(yaml_key("api-keys"), Value::Sequence(api_keys.into_iter().map(Value::String).collect()));
+    }
     remove_legacy_api_keys(root);
     Ok(())
 }
 
-#[cfg(test)]
-pub fn remove_legacy_api_keys(root: &mut Mapping) {
+fn remove_legacy_api_keys(root: &mut Mapping) {
     if let Some(provider) = yaml_mapping_value_mut(root, "auth")
         .and_then(Value::as_mapping_mut)
         .and_then(|m| yaml_mapping_value_mut(m, "providers"))

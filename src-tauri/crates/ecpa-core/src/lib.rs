@@ -165,6 +165,8 @@ pub fn normalize_app_locale(locale: &str) -> &'static str {
         "ja"
     } else if norm.starts_with("ru") {
         "ru"
+    } else if norm == "tr" || norm.starts_with("tr-") || norm.starts_with("tr_") {
+        "tr"
     } else if matches!(norm.as_str(), "pt" | "pt-br" | "pt_br") {
         "pt-BR"
     } else if matches!(norm.as_str(), "zh-tw" | "zh-hk" | "zh-mo") || norm.starts_with("zh-hant") {
@@ -1498,9 +1500,10 @@ impl GuiConfigState {
         management_key_override: Option<&str>,
     ) -> Result<GuiConfigFile, String> {
         self.update(|config| {
-            let merged_keys = merge_core_api_keys_with_gui_metadata(&config.api_keys, &settings.api_keys, added_api_key.as_ref());
             apply_core_settings_to_gui_config(config, settings);
-            config.api_keys = merged_keys;
+            if let Some(entry) = added_api_key.as_ref() {
+                config.api_keys = merge_core_api_keys_with_gui_metadata(&config.api_keys, &settings.api_keys, Some(entry));
+            }
             config.auth_dir = settings.auth_dir.clone();
             if save_usage_preference {
                 config.usage_statistics_disabled = (!settings.usage_statistics_enabled).then_some(true);

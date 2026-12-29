@@ -865,6 +865,52 @@ fn yaml_edit_runtime_patch_updates_existing_real_core_config() {
 }
 
 #[test]
+fn api_key_updates_replace_the_entire_sequence_and_preserve_neighbors() {
+    for indent in ["  ", ""] {
+        for separator in ["", "\n", "# divider\n", "\n# divider\n\n", "   \n", "  # inner\n"] {
+            for eol in ["\n", "\r\n"] {
+                let input = format!("host: localhost\napi-keys: # active\n{indent}- old-a\n{separator}{indent}- old-b\n\n# Next section\n  # port details\nport: 8317\nother:\n  - keep\n").replace('\n', eol);
+                for keys in [vec!["new".to_string()], vec![]] {
+                    let output = patch_core_api_keys_yaml(&input, &keys).unwrap();
+                    assert_eq!(parse_settings(&output).api_keys, keys, "{input:?}");
+                    assert!(!output.contains("old-"), "{output:?}");
+                    assert_contains_all(&output, &["# Next section", "# port details"]);
+                    let mut expected = parse_yaml("host: localhost\nport: 8317\nother: [keep]");
+                    if !keys.is_empty() { expected["api-keys"] = parse_yaml("[new]"); }
+                    assert_eq!(parse_yaml(&output), expected);
+                    assert_eq!(patch_core_api_keys_yaml(&output, &keys).unwrap(), output);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn api_key_edits_respect_yaml_key_identity_and_collection_style() {
+    for input in [
+        "\"api-keys\":\n  - old\nport: 8317\n",
+        "api-keys : [old]\nport: 8317\n",
+        "api-keys: [\n  old,\n  older\n]\nport: 8317\n",
+        "api-keys:extra: keep\napi-keys: [old]\nport: 8317\n",
+        "api-keys:extra: keep\nport: 8317\n",
+        "{api-keys: [old], port: 8317}\n",
+        "api-keys: [old]\n",
+        "access:\n  'api-keys': [old, older]\nport: 8317\n",
+        "access:\n  api-keys:\n    - old\n# divider\n    - older\nport: 8317\n",
+    ] {
+        for keys in [vec!["new".to_string()], vec![]] {
+            let mut expected = parse_yaml(input);
+            let output = patch_core_api_keys_yaml(input, &keys).unwrap();
+            let values = serde_norway::to_value(&keys).unwrap();
+            if expected.get("access").is_some() { expected["access"]["api-keys"] = values; }
+            else if keys.is_empty() { expected.as_mapping_mut().unwrap().remove("api-keys"); }
+            else { expected["api-keys"] = values; }
+            assert_eq!(parse_yaml(&output), expected, "{input}");
+        }
+    }
+}
+
+#[test]
 fn runtime_api_key_patch_replaces_indentationless_core_sequence() {
     let rendered = patch_core_api_keys_yaml("host: 0.0.0.0\nport: 8317\nauth-dir: /tmp/oauth\napi-keys:\n- '123456'\ndebug: false\n", &[DEFAULT_API_KEY.into()]).unwrap();
     assert_eq!(parse_settings(&rendered).api_keys, vec![DEFAULT_API_KEY]);
@@ -1438,6 +1484,51 @@ fn manual_toml_edit_with_utf8_bom_and_single_field_allow_lan_edits_are_preserved
 }
 
 #[test]
+fn client_key_import_preserves_unquoted_scalars_and_rejects_malformed_entries() {
+    let root = TestDir::new("client-key-scalars");
+    let gui = root.join(GUI_CONFIG_FILE);
+    let core = root.join(CORE_CONFIG_FILE);
+    for prefix in ["", "config-version: 8\naccess:\n  "] {
+        let input = format!("{prefix}api-keys: [123456, '0099', 001234, TRUE, 1e3, mixed-key]\n");
+        write_file(&core, &input);
+        let expected = ["123456", "0099", "001234", "TRUE", "1e3", "mixed-key"];
+        let keys = newer_core_api_keys_at(&gui, &core).unwrap().unwrap();
+        assert_eq!(keys, expected);
+        update_core_config_meta_cache(&core, &input);
+        assert_eq!(read_core_config_settings_at(&core).unwrap().api_keys, expected);
+        let saved = patch_core_api_keys_yaml(&input, &keys).unwrap();
+        assert_eq!(parse_settings(&saved).api_keys, expected);
+        write_file(&core, &format!("{prefix}api-keys: [[invalid]]\n"));
+        assert!(newer_core_api_keys_at(&gui, &core).is_err());
+    }
+}
+
+#[test]
+fn startup_imports_only_explicit_keys_from_newer_yaml() {
+    let root = TestDir::new("startup-api-keys");
+    let gui = root.join(GUI_CONFIG_FILE);
+    let core = root.join(CORE_CONFIG_FILE);
+    write_file(&gui, "api-keys = []\n");
+    set_file_mtime(&gui, SystemTime::now() - Duration::from_secs(60));
+    for yaml in [
+        "api-keys:\n  - first\n\n# divider\n  - second\n",
+        "config-version: 8\naccess: {api-keys: [first, second]}\n",
+    ] {
+        write_file(&core, yaml);
+        assert_eq!(newer_core_api_keys_at(&gui, &core).unwrap().unwrap(), ["first", "second"]);
+    }
+    write_file(&core, "access: {api-keys: []}\n");
+    assert_eq!(newer_core_api_keys_at(&gui, &core).unwrap(), Some(vec![]));
+    write_file(&core, "port: 8317\n");
+    assert_eq!(newer_core_api_keys_at(&gui, &core).unwrap(), None);
+    write_file(&core, "api-keys: [\n");
+    assert!(newer_core_api_keys_at(&gui, &core).is_err());
+    write_file(&core, "api-keys: [revoked]\n");
+    set_file_mtime(&core, SystemTime::now() - Duration::from_secs(120));
+    assert_eq!(newer_core_api_keys_at(&gui, &core).unwrap(), None);
+}
+
+#[test]
 fn core_settings_read_respects_whichever_config_file_is_newer() {
     let root = TestDir::new("core-read-respects-newer-config");
     let install_dir = root.join("cpa-core");
@@ -1562,4 +1653,60 @@ fn acp_prompt_rules_do_not_depend_on_devin_rules() {
     let yaml = "config-version: 8\noauth:\n  providers:\n    antigravity:\n      sensitive-patterns-replace: [{pattern: first}]\n    devin:\n      sensitive-patterns-replace: bad\n";
     let rules = core_antigravity_prompt_rules_from_value(&parse_yaml(yaml)).unwrap();
     assert_eq!(rules.patterns, vec![("first".into(), "".into())]);
+}
+
+#[test]
+fn client_key_import_handles_legacy_fields_mappings_and_aliases() {
+    for prefix in ["api-keys", "access:\n  api-keys", "auth:\n  providers:\n    config-api-key:\n      api-keys",
+        "auth:\n  providers:\n    config-api-key:\n      api-key-entries"] {
+        let yaml = format!("other: &id 0xFF\n{prefix}: [TRUE, 1e3, &k 1234, *k, *id, {{api-key: FALSE}}, {{key: 0xBB}}, null]\n");
+        let doc = parse_settings_document(&yaml).unwrap();
+        assert_eq!(core_config_settings_from_value(&doc).unwrap().api_keys, ["TRUE", "1e3", "1234", "1234", "0xFF", "FALSE", "0xBB"]);
+        assert_eq!(doc["other"].as_u64(), Some(255));
+    }
+}
+
+#[test]
+fn client_key_import_requires_explicit_empty_sequence_to_clear_authentication() {
+    let root = TestDir::new("client-key-reload");
+    let path = root.join(CORE_CONFIG_FILE);
+    let gui = GuiConfigFile { api_keys: vec![GuiApiKeyEntry { key: "keep-me".into(), remark: "remark".into() }], ..Default::default() };
+    for keys in ["", " # pending", " null", " ~", " ['']", " [null, ' ']", "\n    -"] {
+        let input = format!("config-version: 8\naccess:\n  api-keys:{keys}\n  other: true\n");
+        write_file(&path, &input);
+        assert!(!read_core_config_settings_at(&path).unwrap().api_keys_configured, "{input}");
+        assert_eq!(reload_core_config_at(&path, &gui).unwrap().api_keys, ["keep-me"]);
+        let restored = fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_yaml(&restored)["access"]["other"].as_bool(), Some(true));
+        assert_eq!(parse_settings(&restored).api_keys, ["keep-me"]);
+    }
+    for (keys, expected) in [(" []", vec![]), ("\n    - next\n    -", vec!["next"])] {
+        let input = format!("access:\n  api-keys:{keys}\n");
+        write_file(&path, &input);
+        let settings = reload_core_config_at(&path, &gui).unwrap();
+        assert!(settings.api_keys_configured);
+        assert_eq!(settings.api_keys, expected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    }
+    let invalid = "access: {api-keys: [{missing: key}]}\n";
+    write_file(&path, invalid);
+    assert!(reload_core_config_at(&path, &gui).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+}
+
+#[test]
+fn live_reload_migrates_provider_records_to_effective_client_keys() {
+    let root = TestDir::new("client-key-conversion");
+    let path = root.join(CORE_CONFIG_FILE);
+    for field in ["api-keys", "api-key-entries"] {
+        let input = format!("config-version: 8\nauth:\n  providers:\n    config-api-key:\n      keep: true\n      {field}: [TRUE, 1e3, 0xFF]\n");
+        write_file(&path, &input);
+        let settings = reload_core_config_at(&path, &GuiConfigFile::default()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        let doc = parse_yaml(&saved);
+        assert_eq!(doc["access"]["api-keys"], serde_norway::to_value(["TRUE", "1e3", "0xFF"]).unwrap());
+        assert_eq!(doc["auth"]["providers"]["config-api-key"], parse_yaml("{keep: true}"));
+        assert_eq!(settings.api_keys, ["TRUE", "1e3", "0xFF"]);
+        assert_eq!(patch_core_api_keys_yaml(&saved, &settings.api_keys).unwrap(), saved);
+    }
 }

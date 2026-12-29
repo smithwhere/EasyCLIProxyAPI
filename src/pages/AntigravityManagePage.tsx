@@ -13,7 +13,7 @@ import { EmptyState } from '../components/EmptyState';
 import { Notice } from '../components/Notice';
 import { SearchInput } from '../components/SearchInput';
 import { SegmentedControl } from '../components/SegmentedControl';
-import { SelectMenu, type SelectMenuOption } from '../components/SelectMenu';
+import { Select } from '../components/Select';
 import { Switch } from '../components/Switch';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useI18n } from '../i18n';
@@ -78,6 +78,7 @@ const fmtTime = (locale: string, v: string | null, opts: Intl.DateTimeFormatOpti
 };
 
 function CopyBadge({ copy, t }: { copy: AntigravityBridgeStatus['copy']; t: TFn }) {
+  if (copy.archMismatch) return <Badge tone="warning" dot>{t('copyArchMismatch')}</Badge>;
   const tone: BadgeTone = copy.running ? 'success' : copy.built ? 'info' : 'neutral';
   const label = copy.running ? t('copyRunning') : copy.built ? t('copyReady', { version: copy.metadata?.version ?? '' }) : t('copyNotBuilt');
   return <Badge tone={tone} dot>{label}</Badge>;
@@ -142,10 +143,11 @@ const SetupReadinessStrip = memo(function SetupReadinessStrip({
   const { t, buildCopy, browsePath } = ctx;
   const { source, electron } = status;
   const { canBuild } = source;
+  const invalidLocalZip = electron.localOverride && !electron.verified;
   const titleKey: MsgKey = canBuild ? 'setupReadyTitle' : source.exists ? 'setupSourceIncompatibleTitle' : 'setupNeedSourceTitle';
-  const desc = canBuild
-    ? t('setupReadyDesc', { version: electron.expectedVersion })
-    : sourceFailure(source, t);
+  const desc = !canBuild ? sourceFailure(source, t)
+    : invalidLocalZip ? t('invalidLocalElectron')
+    : t('setupReadyDesc', { version: electron.expectedVersion });
 
   return (
     <section className="agy-setup-strip surface-card">
@@ -157,15 +159,17 @@ const SetupReadinessStrip = memo(function SetupReadinessStrip({
         <p className="agy-hint-line">{desc}</p>
         <div className="agy-setup-checks">
           <SourceBadge source={source} compact t={t} />
-          <Badge size="sm" tone={electron.verified ? 'success' : 'neutral'}>
-            {t(electron.verified ? 'setupCheckElectronReady' : 'setupCheckElectronAuto')}
-          </Badge>
+          {!invalidLocalZip && (
+            <Badge size="sm" tone={electron.verified ? 'success' : 'neutral'}>
+              {t(electron.verified ? 'setupCheckElectronReady' : 'setupCheckElectronAuto')}
+            </Badge>
+          )}
           <Badge size="sm" tone="neutral" icon={<HardDrive size={12} />}>{t('setupCheckStorage')}</Badge>
         </div>
       </div>
       <div className="agy-setup-strip-actions">
         {canBuild ? (
-          <Button variant="primary" size="sm" icon={<Hammer size={14} />} loading={busyAction === 'build-copy'} disabled={Boolean(busyAction) || !status.platformSupported || status.copy.running} onClick={buildCopy}>
+          <Button variant="primary" size="sm" icon={<Hammer size={14} />} loading={busyAction === 'build-copy'} disabled={Boolean(busyAction) || !status.platformSupported || status.copy.running || invalidLocalZip} onClick={buildCopy}>
             {t(busyAction === 'build-copy' ? 'buildingCopy' : 'oneClickBuild')}
           </Button>
         ) : (
@@ -269,6 +273,11 @@ const CopySettingsPanel = memo(function CopySettingsPanel({
 
   const anyBusy = Boolean(busyAction);
   const { copy, source, electron } = status;
+  const invalidLocalZip = electron.localOverride && !electron.verified;
+  const electronError = electron.archiveNameMismatch ? t('electronMismatch', { name: electron.archiveName })
+    : invalidLocalZip && electron.archiveExists && !electron.checksumsExists
+      ? t('electronChecksumMissing', { name: electron.checksumsPath.split(/[\\/]/).pop() ?? '' })
+      : electron.error;
   const meta = copy.metadata;
   const storageRows: readonly [MsgKey, string][] = [
     ['storageRootLabel', status.bridgeRootDir],
@@ -318,7 +327,7 @@ const CopySettingsPanel = memo(function CopySettingsPanel({
         <div className="agy-card-actions agy-build-actions">
           <Button
             variant="primary" size="sm" icon={<Hammer size={14} />} loading={busyAction === 'build-copy'}
-            disabled={anyBusy || !status.platformSupported || !source.canBuild || copy.running} onClick={buildCopy}
+            disabled={anyBusy || !status.platformSupported || !source.canBuild || copy.running || invalidLocalZip} onClick={buildCopy}
           >
             {t(busyAction === 'build-copy' ? 'buildingCopy' : copy.built ? 'rebuildCopy' : 'buildCopy')}
           </Button>
@@ -359,10 +368,10 @@ const CopySettingsPanel = memo(function CopySettingsPanel({
       <SectionCard
         title={<h2>{t('advancedCardTitle')}</h2>}
         extra={
-          <Badge tone={electron.verified ? 'success' : 'neutral'} icon={electron.verified ? <CheckCircle2 size={13} /> : undefined}>
+          <Badge tone={invalidLocalZip ? 'danger' : electron.verified ? 'success' : 'neutral'} icon={electron.verified ? <CheckCircle2 size={13} /> : undefined}>
             {electron.verified
               ? t('electronVerified', { name: electron.archiveName, size: fmtMb(electron.sizeBytes) })
-              : t('electronMissing', { name: electron.archiveName })}
+              : invalidLocalZip ? t('invalidLocalElectron') : t('electronMissing', { name: electron.archiveName })}
           </Badge>
         }
       >
@@ -381,11 +390,17 @@ const CopySettingsPanel = memo(function CopySettingsPanel({
           <p className="agy-hint-line">{t('syncMcpHint')}</p>
         </div>
         <p className="agy-hint-line">{t('electronDesc', { version: electron.expectedVersion })}</p>
-        {electron.error ? <Notice tone="error" live={false}>{electron.error}</Notice> : null}
+        {electronError ? <Notice tone="error" live={false}>{electronError}</Notice> : null}
         <div className="agy-card-actions">
-          <Button variant="secondary" size="sm" icon={<Download size={14} />} loading={busyAction === 'download-electron'} disabled={anyBusy} onClick={handleDownloadElectron}>
-            {busyAction === 'download-electron' ? t('downloadingElectron') : t('downloadElectron', { version: electron.expectedVersion })}
-          </Button>
+          {electron.localOverride ? (
+            <Button variant="secondary" size="sm" disabled={anyBusy} onClick={() => void runAction('reset-electron', () => bridge.saveAntigravityBridgeSettings({ electronArchivePath: '' }))}>
+              {t('automaticElectron')}
+            </Button>
+          ) : (
+            <Button variant="secondary" size="sm" icon={<Download size={14} />} loading={busyAction === 'download-electron'} disabled={anyBusy} onClick={handleDownloadElectron}>
+              {busyAction === 'download-electron' ? t('downloadingElectron') : t('downloadElectron', { version: electron.expectedVersion })}
+            </Button>
+          )}
           <Button variant="secondary" size="sm" disabled={anyBusy} onClick={() => browsePath('electron')}>{t('pickLocalArchive')}</Button>
         </div>
       </SectionCard>
@@ -426,7 +441,7 @@ const DiagnosticsPanel = memo(function DiagnosticsPanel({
                 <div className="agy-patch-pills">
                   {entry.orchestratorOnly ? <Badge size="sm" tone="warning">{t('badgeOrchestratorOnly')}</Badge> : null}
                   {entry.supportsThinking ? <Badge size="sm" tone="info">{`Thinking (${entry.effort})`}</Badge> : null}
-                  {entry.supportsImages ? <Badge size="sm" tone="accent">Vision</Badge> : null}
+                  {entry.supportsImages ? <Badge size="sm" tone="accent">{t('imagesToggle')}</Badge> : null}
                 </div>
               </td>
             </>
@@ -561,7 +576,7 @@ const AddModelsDialog = memo(function AddModelsDialog({
     () => filtered.reduce((n, m) => n + (selectedIds.has(m.id) ? 1 : 0), 0),
     [filtered, selectedIds],
   );
-  const cpaKeyOptions: SelectMenuOption[] = useMemo(
+  const cpaKeyOptions = useMemo(
     () => (status?.cpa.availableKeys ?? []).map((k) => ({ value: k.key, label: k.remark ? `${k.remark} (${k.masked})` : k.masked })),
     [status?.cpa.availableKeys],
   );
@@ -658,7 +673,9 @@ const AddModelsDialog = memo(function AddModelsDialog({
                 <input type="text" className="agy-input agy-input-mono is-readonly" value={status.cpa.baseUrl} readOnly />
               </Field>
               <Field as="div" label={t('cpaKeyLabel')}>
-                <SelectMenu className="agy-select-menu" value={status.cpa.selectedApiKey} options={cpaKeyOptions} ariaLabel={t('cpaKeyLabel')} disabled={anyBusy} onChange={handleCpaKeyChange} />
+                <Select className="agy-select-menu" value={status.cpa.selectedApiKey} aria-label={t('cpaKeyLabel')} disabled={anyBusy} onChange={(event) => handleCpaKeyChange(event.target.value)}>
+                  {cpaKeyOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </Select>
               </Field>
             </>
           ) : (
@@ -749,7 +766,7 @@ const EditModelDialog = memo(function EditModelDialog({
   const [error, setError] = useState<string | null>(null);
   const [orchError, setOrchError] = useState<string | null>(null);
 
-  const wireModeOptions: SelectMenuOption[] = useMemo(
+  const wireModeOptions = useMemo(
     () => WIRE_MODES.map((value) => ({ value, label: t(WIRE_KEYS[value]) })),
     [t],
   );
@@ -817,7 +834,9 @@ const EditModelDialog = memo(function EditModelDialog({
             {error ? <small className="agy-field-error">{error}</small> : null}
           </Field>
           <Field as="div" label={t('wireModeLabel')}>
-            <SelectMenu className="agy-select-menu" value={wireMode} options={wireModeOptions} ariaLabel={t('wireModeLabel')} onChange={(v) => setWireMode(v as WireMode)} />
+            <Select className="agy-select-menu" value={wireMode} aria-label={t('wireModeLabel')} onChange={(event) => setWireMode(event.target.value as WireMode)}>
+              {wireModeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </Select>
           </Field>
         </div>
         <Field label={t('orchestratorContextLabel')}>
@@ -1093,6 +1112,8 @@ export function AntigravityManagePage() {
         <div className="agy-loading-card surface-card">{t('loading')}</div>
       ) : status ? (
         <div id={activeTabDef.panelId} role="tabpanel" aria-labelledby={activeTabDef.id} className="agy-section-stack">
+          {status.copy.archMismatch ? <Notice tone="warn" live={false}>{t('rebuildArchHint')}</Notice> : null}
+          {status.runningUnderRosetta && activeTab === 'copy' ? <Notice tone="info" live={false}>{t('rosettaHint')}</Notice> : null}
           {activeTab === 'models' ? (
             <>
               {!status.copy.built && status.platformSupported ? <SetupReadinessStrip status={status} busyAction={busyAction} ctx={ctx} /> : null}

@@ -1106,8 +1106,7 @@ pub(crate) fn inspect_agent_managed_config_from_parsed(
             let exp = agent_effective_loopback_origin("claude-code", port);
             let configured = env.and_then(|e| e.get("ANTHROPIC_BASE_URL")?.as_str()).map(str::trim) == Some(exp.as_str())
                 && env.and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN")?.as_str()) == Some(api_key)
-                && env.and_then(|e| e.get(CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY_ENV)?.as_str()) == Some("1")
-                && env.and_then(|e| e.get(CLAUDE_CODE_AUTO_MODE_SERVER_ENV)?.as_str()) == Some("0");
+                && env.and_then(|e| e.get(CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY_ENV)?.as_str()) == Some("1");
             let model = non_empty_trimmed(env.and_then(|e| e.get("ANTHROPIC_MODEL")).or_else(|| f.value.get("model")))
                 .map(strip_claude_code_context_suffix).map(str::to_string);
             (configured, model)
@@ -1458,7 +1457,6 @@ pub(crate) fn find_linux_opencode_desktop_application_in_roots(
     find_linux_desktop_spec_in_roots(home, exec_dirs, &LINUX_OPENCODE_SPEC, &[], data_dirs, appimage_dirs, Path::is_file)
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn tokenize_linux_desktop_exec(value: &str) -> Vec<String> {
     let (mut tokens, mut cur, mut quote, mut esc) = (Vec::new(), String::new(), None, false);
     for ch in value.chars() {
@@ -2498,7 +2496,7 @@ pub(crate) fn find_windows_squirrel_claude_executable(root: &Path) -> Option<Pat
 pub(crate) fn extract_windows_squirrel_claude_version(executable: &Path) -> Option<String> {
     let parent = executable.parent()?;
     if let Some(pn) = parent.file_name().and_then(|v| v.to_str()) {
-        if pn.len() > 4 && pn[..4].eq_ignore_ascii_case("app-") {
+        if pn.len() > 4 && pn.as_bytes()[..4].eq_ignore_ascii_case(b"app-") {
             if let Some(v) = normalize_detected_agent_version(&pn[4..]) { return Some(v); }
         }
     }
@@ -2678,7 +2676,7 @@ pub(crate) fn inspect_claude_code_model_mappings_from_value(root: &Value) -> Opt
 
 pub(crate) fn strip_claude_code_context_suffix(value: &str) -> &str {
     let mut v = value.trim();
-    while v.len() >= 4 && v[v.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    while v.len() >= 4 && v.as_bytes()[v.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         v = v[..v.len() - 4].trim_end();
     }
     v

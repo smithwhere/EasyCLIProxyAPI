@@ -10,7 +10,10 @@ impl Drop for TestCore {
     fn drop(&mut self) {
         self.stop();
         if std::thread::panicking() { eprintln!("{}", fs::read_to_string(self.directory.join("core.log")).unwrap_or_default()); }
-        if self.directory.parent() == Some(std::env::temp_dir().as_path())
+        let temp = std::env::temp_dir();
+        #[cfg(target_os = "macos")]
+        let temp = fs::canonicalize(&temp).unwrap_or(temp);
+        if self.directory.parent() == Some(temp.as_path())
             && self.directory.file_name().unwrap().to_string_lossy().starts_with("cpa-gui-agent-v8-contract-")
         { let _ = fs::remove_dir_all(&self.directory); }
     }
@@ -102,6 +105,28 @@ async fn spawn_usage_upstream() -> (u16, tokio::task::JoinHandle<()>) {
         }
     });
     (port, task)
+}
+
+#[tokio::test]
+#[ignore = "requires CPA_V8_TEST_CORE pointing to a v8 executable"]
+async fn v8_rejects_both_revoked_keys_after_legacy_yaml_rotation() {
+    let mut core = TestCore::new("v8-contract-legacy-rotation", 3);
+    let input = format!(
+        "host: 127.0.0.1\nport: {}\nauth-dir: '{}'\nremote-management: {{secret-key: {SECRET}, disable-control-panel: true}}\napi-keys:\n  - old-one\n\n# divider\n  - old-two\n\n# Next section\ndebug: false\n",
+        core.port, path_to_string(&core.directory.join("auth"))
+    );
+    fs::write(&core.config, input).unwrap();
+    core.start().await;
+    for key in ["old-one", "old-two"] { core.wait_for_client_key(key, 200).await; }
+    let current = fs::read_to_string(&core.config).unwrap();
+    let rotated = patch_core_api_keys_yaml(&current, &["replacement".into()]).unwrap();
+    assert!(rotated.contains("# Next section"));
+    write_core_config_if_changed(&core.config, &rotated).unwrap();
+    for restart in [false, true] {
+        if restart { core.stop(); core.start().await; }
+        core.wait_for_client_key("replacement", 200).await;
+        for key in ["old-one", "old-two"] { core.wait_for_client_key(key, 401).await; }
+    }
 }
 
 #[tokio::test]
@@ -229,7 +254,7 @@ async fn v8_reloads_usage_after_repeated_gui_saves_in_both_config_layouts() {
         "config-version: 8\nmanagement: {disable-control-panel: true, disable-auto-update-panel: true}\nobservability: {usage: {usage-statistics-enabled: false}}\nusage-statistics-enabled: true\n",
     ] {
         let mut core = TestCore::new("v8-contract-usage", 2);
-        let gui = GuiConfigFile { usage_statistics_enabled: false, ..core.gui("existing-credentials", None) };
+        let gui = GuiConfigFile { usage_statistics_enabled: false, ..core.gui("existing-credentials", Some("isolated-client-key")) };
         let (upstream_port, upstream_task) = spawn_usage_upstream().await;
         fs::create_dir_all(&gui.auth_dir).unwrap();
         let initial = format!("{initial}openai-compatibility:\n  - name: isolated-usage-test\n    base-url: http://127.0.0.1:{upstream_port}/v1\n    api-key-entries: [{{api-key: isolated-upstream-key}}]\n    models: [{{name: usage-probe, alias: usage-probe}}]\n");
