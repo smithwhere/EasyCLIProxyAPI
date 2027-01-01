@@ -113,7 +113,7 @@ pub const DEFAULT_DISABLE_COOLING: bool = true;
 pub const DEFAULT_TRANSIENT_ERROR_COOLDOWN_SECONDS: i64 = -1;
 pub const DEFAULT_LOGS_MAX_TOTAL_SIZE_MB: u32 = 0;
 pub const DEFAULT_ERROR_LOGS_MAX_FILES: u32 = 10;
-pub const DEFAULT_REDIS_USAGE_QUEUE_RETENTION_SECONDS: u32 = 60;
+pub const DEFAULT_REDIS_USAGE_QUEUE_RETENTION_SECONDS: u32 = 3600;
 const LEGACY_DEFAULT_MANAGEMENT_SECRET_KEY: &str = "123456";
 pub const MANAGED_AGENT_PROVIDER_ID: &str = "cpa-gui";
 pub const PI_AGENT_ID: &str = "pi";
@@ -662,9 +662,9 @@ struct GuiConfigPresence {
     reverse_proxy: Option<crate::reverse_proxy::ReverseProxyConfig>,
 }
 
-pub fn parse_gui_config_host_presence(content: &str) -> Result<(bool, bool), String> {
+pub fn parse_gui_config_presence(content: &str) -> Result<(bool, bool, bool), String> {
     let p: GuiConfigPresence = toml::from_str(content).map_err(|e| format!("Failed to parse GUI configuration field: {e}"))?;
-    Ok((p.host.is_some(), p.allow_lan.is_some()))
+    Ok((p.host.is_some(), p.allow_lan.is_some(), p.redis_usage_queue_retention_seconds.is_some()))
 }
 
 #[derive(Clone, Serialize)]
@@ -728,6 +728,8 @@ pub struct AgentConfigStatus {
     pub current_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_base_url: Option<String>,
     pub oauth_configuration: bool,
     pub codex_native_oauth: bool,
     pub codex_openai_provider: bool,
@@ -1134,6 +1136,8 @@ pub struct CoreMetadata {
     pub version: String,
     pub asset_name: String,
     pub installed_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_install_id: Option<String>,
 }
 
 struct DownloadedArchive {

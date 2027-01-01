@@ -38,6 +38,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       window.autoUpdateTest = { calls: [], override: null, appUnsupported: false };
       window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
         window.autoUpdateTest.calls.push({ command, args });
+        if (command === 'start_app_update') {
+          window.autoUpdateTest.sendProgress = () => invoke(command, args, options);
+          await new Promise(resolve => { window.autoUpdateTest.finishCleanup = resolve; });
+          return {
+            running: true, cancellable: true, phase: 'checking', targetVersion: null,
+            downloadedBytes: 0, totalBytes: null, percent: null, message: null,
+          };
+        }
         const result = await invoke(command, args, options);
         if (command === 'get_auto_update_status' && window.autoUpdateTest.override) return { ...result, ...window.autoUpdateTest.override };
         if (command === 'check_app_update' && window.autoUpdateTest.appUnsupported) {
@@ -128,6 +136,41 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.equal(await page.evaluate(() => window.autoUpdateTest.calls.filter(call => call.command === 'get_auto_update_status').length), readsBefore, 'leaving version management stops polling');
     const calls = await page.evaluate(() => window.autoUpdateTest.calls.map(call => call.command));
     assert(!calls.some(command => /^(start_core|install_core|start_app_update)/.test(command)));
+    await page.evaluate(() => {
+      window.autoUpdateTest.appUnsupported = false;
+      window.autoUpdateTest.override = {
+        settings: { enabled: true, updateApp: true, updateCore: true },
+        phase: 'downloading', target: 'core', version: '8.1.41',
+      };
+      window.dispatchEvent(new CustomEvent('app:navigate', { detail: 'versions' }));
+    });
+    await panel.getByText('Downloading and verifying the update').waitFor();
+    await page.locator('.app-module-card').getByRole('button', { name: 'Update Now', exact: true }).click();
+    const dialog = page.locator('.app-update-dialog');
+    await dialog.getByRole('button', { name: 'Update Now', exact: true }).click();
+    await page.waitForFunction(() => Boolean(window.autoUpdateTest.finishCleanup), null, { polling: 50 });
+    await dialog.locator('.install-dialog-phase').waitFor({ timeout: 3000 });
+    assert.equal(await dialog.getByRole('checkbox').count(), 0, 'no second confirmation during cleanup');
+    await page.evaluate(() => window.autoUpdateTest.finishCleanup());
+    await dialog.getByRole('button', { name: 'Cancel Download', exact: true }).waitFor();
+    assert.equal(await page.locator('.app-module-card').getByRole('button', { name: 'Update Now', exact: true }).isDisabled(), true);
+    await page.evaluate(() => window.autoUpdateTest.sendProgress());
+    await dialog.getByText('Browser Mock is downloading an update').waitFor();
+    await dialog.getByRole('button', { name: 'Cancel Download', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.autoUpdateTest.calls.filter(c => c.command === 'start_app_update').length), 1);
+    // A late start response must not reopen a task that has already been cancelled.
+    await page.evaluate(() => { window.autoUpdateTest.finishCleanup = null; });
+    await page.locator('.app-module-card').getByRole('button', { name: 'Update Now', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Update Now', exact: true }).click();
+    await page.waitForFunction(() => Boolean(window.autoUpdateTest.finishCleanup), null, { polling: 50 });
+    await page.evaluate(() => window.autoUpdateTest.sendProgress());
+    await dialog.getByRole('button', { name: 'Cancel Download', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await page.evaluate(() => window.autoUpdateTest.finishCleanup());
+    await page.clock.fastForward(100);
+    assert.equal(await dialog.isVisible(), false);
+    assert.equal(await page.locator('.app-module-card').getByRole('button', { name: 'Update Now', exact: true }).isEnabled(), true);
     assert.deepEqual(errors, []); assert.deepEqual(external, []);
     const preview = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
     await preview.route('**/*', route => route.request().url().startsWith(`${base}/`) ? route.continue() : route.abort());
@@ -159,6 +202,52 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await previewPanel.screenshot({ path: path.join(output, 'dense-panel-zh.png') });
     await preview.screenshot({ path: path.join(output, 'dense-version-page-zh.png') });
     layoutMeasurements.push({ width: 1920, locale: 'zh-CN', panelHeight: (await previewPanel.boundingBox()).height });
+    await preview.evaluate(async () => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = async (command, ...args) => {
+        const result = await invoke(command, ...args);
+        if (command === 'get_runtime_capabilities') return { ...result, mode: 'webui', canOpenLocalBrowser: false };
+        if (command !== 'check_app_update') return result;
+        const versions = { ...result, currentVersion: '0.3.162', latestVersion: '0.3.164' };
+        if (!window.testDirectoryIssue) return versions;
+        return { ...versions, autoUpdateSupported: false, directoryIssue: window.testDirectoryIssue, unsupportedReason: 'Raw write failure' };
+      };
+      const { loadRuntimeCapabilities } = await import('/src/services/rpc.ts');
+      // Enable the mock IPC transport while loading the server capabilities.
+      const previous = window.isTauri;
+      window.isTauri = true;
+      try { await loadRuntimeCapabilities(); } finally { window.isTauri = previous; }
+    });
+    const card = preview.locator('.app-module-card');
+    await card.getByRole('heading', { name: 'WebUI 服务端' }).waitFor();
+    const check = card.getByRole('button', { name: '检查更新', exact: true });
+    const install = card.getByRole('button', { name: '立即升级', exact: true });
+    const notice = card.locator('.app-update-permission');
+    await install.waitFor();
+    await preview.evaluate(() => { window.testDirectoryIssue = { kind: 'readOnly', path: '/opt/ecpa', platform: 'linux' }; });
+    await check.click();
+    await notice.getByText(/目录 \/opt\/ecpa 为只读/).waitFor();
+    assert.match(await notice.innerText(), /systemd.*ReadWritePaths/);
+    assert.match(await notice.getByRole('link').getAttribute('href'), /headless-webui\.md#webui-update-permissions$/);
+    assert.equal(await install.count(), 0);
+    assert.match(await previewPanel.innerText(), /仍可单独设置内核更新/);
+    assert.doesNotMatch(await previewPanel.innerText(), /Raw write failure/);
+    await card.screenshot({ path: path.join(output, 'webui-readonly-zh.png') });
+    await preview.setViewportSize({ width: 390, height: 900 });
+    await preview.evaluate(() => { window.testDirectoryIssue = { kind: 'permissionDenied', path: '/opt/ecpa/cpa-core', platform: 'linux' }; });
+    await check.click();
+    await notice.getByText(/没有 \/opt\/ecpa\/cpa-core 的写入权限/).waitFor();
+    assert(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await card.screenshot({ path: path.join(output, 'webui-permission-zh-mobile.png') });
+    await preview.evaluate(() => { window.testDirectoryIssue = { kind: 'permissionDenied', path: '/Applications/ECPA', platform: 'macos' }; });
+    await check.click();
+    await notice.getByText(/Applications/).waitFor();
+    assert.doesNotMatch(await notice.innerText(), /systemd/);
+    assert.equal(await notice.getByRole('link').count(), 0);
+    await preview.evaluate(() => { window.testDirectoryIssue = null; });
+    await check.click();
+    await install.waitFor();
+    assert.equal(await notice.count(), 0, 'a successful recheck clears the permission warning');
     await fs.writeFile(path.join(output, 'compact-layout-measurements.json'), JSON.stringify(layoutMeasurements, null, 2));
     console.log(`PASS: automatic update defaults, validation, next-startup-only settings, independent targets, retry, downloaded status, draft preservation, commit lock and responsive settings; port=${port}; no real kernel or external requests.`);
   } finally { await browser?.close(); await server.close(); }

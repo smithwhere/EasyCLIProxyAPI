@@ -191,6 +191,7 @@ function createAgentStatuses() {
       appVersion: id === 'claude-desktop' ? '0.12.8' : id === 'stepcode' ? '1.0.1' : null, pluginVersion: id === 'pi' ? '0.4.2' : null,
       configExists: true, configValid: true, configured, connectionState: configured ? 'configured' : 'not-configured',
       configurationSynchronized: true, currentModel: model, currentApiKey: 'mock-key-1',
+      currentBaseUrl: id === 'antigravity-cli' && configured ? 'http://127.0.0.1:8317' : undefined,
       oauthConfiguration: id === 'codex', codexNativeOauth: false, codexOpenaiProvider: false, codexRemoteCompaction: false,
       modificationEnabled: configured, modificationState: configured ? 'applied' : 'unconfigured',
       backupAvailable: true, appliedModel: model,
@@ -259,7 +260,7 @@ function createState(scenario: BrowserMockScenario) {
     coreConfig: {
       apiKeys: [{ apiKey: 'sk-browser-mock-2026', remark: 'Browser Mock key' }, { apiKey: 'sk-browser-demo-secondary', remark: 'Secondary demo key' }],
       debug: false, commercialMode: false, loggingToFile: true, logsMaxTotalSizeMb: 256, errorLogsMaxFiles: 10,
-      usageStatisticsEnabled: true, redisUsageQueueRetentionSeconds: 60, requestLog: false, pluginsEnabled: false,
+      usageStatisticsEnabled: true, redisUsageQueueRetentionSeconds: 3600, requestLog: false, pluginsEnabled: false,
       managementSecretConfigured: true, managementSecretIsLegacyDefault: false, managementSecretReadable: true,
       managementSecretMasked: 'we••••••ef' as string | null,
       host: '127.0.0.1', port: 8317, allowLan: false, routingStrategy: 'round-robin', proxyUrl: '', proxyOverride: false,
@@ -272,7 +273,7 @@ function createState(scenario: BrowserMockScenario) {
       management: { 'allow-remote': false, 'disable-control-panel': false },
       routing: { strategy: 'round-robin', 'session-affinity': true, 'session-affinity-ttl': '30m', retry: { 'request-retry': 3, 'max-retry-credentials': 0, 'max-retry-interval': 30 }, cooldown: { 'disable-cooling': false } },
       requests: { 'proxy-url': '', streaming: { 'bootstrap-retries': 0 } },
-      observability: { logs: { debug: false, 'logging-to-file': true, 'logs-max-total-size-mb': 256, 'error-logs-max-files': 10 }, usage: { 'usage-statistics-enabled': true, 'redis-usage-queue-retention-seconds': 60 } },
+      observability: { logs: { debug: false, 'logging-to-file': true, 'logs-max-total-size-mb': 256, 'error-logs-max-files': 10 }, usage: { 'usage-statistics-enabled': true, 'redis-usage-queue-retention-seconds': 3600 } },
     } as JsonObject,
     softwareSettings: {
       closeBehavior: 'ask', autostartEnabled: false, startCoreOnLaunch: true, silentStartEnabled: false, defaultTerminal: 'auto',
@@ -1120,7 +1121,7 @@ export function createBrowserMockRuntime(
       case 'start_app_update':
         if (payload.preserveCore && !state.appUpdateInfo.preserveCoreSupported) throw new Error('Preserving the core is unsupported');
         Object.assign(state.appUpdateTask, { running: true, cancellable: true, phase: 'downloading', preserveCore: payload.preserveCore === true, targetVersion: typeof payload.expectedVersion === 'string' ? payload.expectedVersion : state.appUpdateInfo.latestVersion, downloadedBytes: 18 * 1024 * 1024, totalBytes: state.appUpdateInfo.downloadSizeBytes, percent: 38, message: 'Browser Mock is downloading an update' });
-        emit('app-update-progress', state.appUpdateTask); return null;
+        emit('app-update-progress', state.appUpdateTask); return clone(state.appUpdateTask);
       case 'cancel_app_update': Object.assign(state.appUpdateTask, { running: false, cancellable: false, phase: 'cancelled', message: 'Browser Mock update canceled' }); emit('app-update-progress', state.appUpdateTask); return null;
       case 'check_latest_core': return clone(state.coreLatest);
       case 'list_core_versions': return clone(state.coreVersions);
