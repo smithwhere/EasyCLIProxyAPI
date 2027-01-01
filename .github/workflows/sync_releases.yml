@@ -287,13 +287,14 @@ jobs:
               branch,
               headers: { "X-GitHub-Api-Version": "2022-11-28" }
             });
-            const upstreamMessage = response.data?.message || "";
-            let message = "上游仓库代码同步成功。";
-            if (upstreamMessage === "Successfully fetched and merged upstream changes") {
-              message = "已成功拉取并合并上游仓库的更新。";
-            } else if (upstreamMessage === "Already up to date") {
-              message = "上游仓库代码已是最新。";
-            }
+            const mergeType = response.data?.merge_type;
+            const message = mergeType === "merge"
+              ? "已成功拉取并合并上游仓库的更新。"
+              : mergeType === "fast-forward"
+                ? "已成功拉取并快进同步上游仓库的更新。"
+                : mergeType === "none"
+                  ? "上游仓库代码已是最新。"
+                  : "上游仓库代码同步成功。";
             console.log(`上游仓库代码同步成功。${message}`);
             core.setOutput("synced", "true");
             core.setOutput("summary", message);
