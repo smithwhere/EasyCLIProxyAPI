@@ -27,8 +27,8 @@ jobs:
         with:
           github-token: ${{ secrets.SYNC_TOKEN }}
           script: |
-            const upstreamOwner = "HyNetworks";
-            const upstreamRepo = "hysteria";
+            const upstreamOwner = "router-for-me";
+            const upstreamRepo = "EasyCLIProxyAPI";
             const myOwner = context.repo.owner;
             const myRepo = context.repo.repo;
             const targetBranch = process.env.SYNC_TARGET_BRANCH;
@@ -324,4 +324,3 @@ jobs:
         run: |
           echo "::error::未同步以下手动草稿 Release：$SKIPPED_DRAFTS"
           exit 1
-
